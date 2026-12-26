@@ -3,6 +3,7 @@
 package tls
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -12,6 +13,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -112,6 +114,11 @@ type RealityConfig struct {
 	LimitFallbackUpload   RealityLimitFallback
 	LimitFallbackDownload RealityLimitFallback
 
+	// SignMldsa65 signs with the server's ML-DSA-65 key, deterministically and without a context. When
+	// it is set, the certificate carries its signature of the handshake, which clients with the public
+	// key (Xray's mldsa65Verify) require.
+	SignMldsa65 func(message []byte) ([]byte, error)
+
 	Config
 }
 
@@ -130,6 +137,7 @@ func (a *RealityConfig) Clone() *RealityConfig {
 		ShortIds:              a.ShortIds,
 		LimitFallbackUpload:   a.LimitFallbackUpload,
 		LimitFallbackDownload: a.LimitFallbackDownload,
+		SignMldsa65:           a.SignMldsa65,
 		Config:                *a.Config.Clone(),
 	}
 }
@@ -204,6 +212,17 @@ var realityServerCert = onceValues(func() (ed25519Priv ed25519.PrivateKey, signe
 	return
 })
 
+const mldsa65SignatureSize = 3309
+
+// realityServerCertMldsa65 is the certificate of the same key with room for an ML-DSA-65 signature.
+var realityServerCertMldsa65 = onceValues(func() (signedCert []byte, signatureAt int) {
+	ed25519Priv, _ := realityServerCert()
+	room := bytes.Repeat([]byte{0xA5}, mldsa65SignatureSize)
+	certificate := x509.Certificate{SerialNumber: &big.Int{}, ExtraExtensions: []pkix.Extension{{Id: []int{0, 0}, Value: room}}}
+	signedCert, _ = x509.CreateCertificate(rand.Reader, &certificate, &certificate, ed25519.PublicKey(ed25519Priv[32:]), ed25519Priv)
+	return signedCert, bytes.Index(signedCert, room)
+})
+
 type realityServerHandshakeStateTLS13 struct {
 	serverHandshakeStateTLS13
 
@@ -270,11 +289,32 @@ func (hs *realityServerHandshakeStateTLS13) handshake() error {
 	*/
 	{
 		ed25519Priv, signedCert := realityServerCert()
+		var signatureAt int
+		if config.SignMldsa65 != nil {
+			signedCert, signatureAt = realityServerCertMldsa65()
+		}
 		signedCert = append([]byte{}, signedCert...)
 
 		h := hmac.New(sha512.New, hs.AuthKey)
 		h.Write(ed25519Priv[32:])
 		h.Sum(signedCert[:len(signedCert)-64])
+
+		if config.SignMldsa65 != nil {
+			serverHello, err := hs.hello.marshal()
+			if err != nil {
+				return err
+			}
+			h.Write(hs.clientHello.original)
+			h.Write(serverHello)
+			signature, err := config.SignMldsa65(h.Sum(nil))
+			if err != nil {
+				return fmt.Errorf("REALITY: sign with the ML-DSA-65 key: %w", err)
+			}
+			if len(signature) != mldsa65SignatureSize {
+				return errors.New("REALITY: invalid ML-DSA-65 signature size")
+			}
+			copy(signedCert[signatureAt:], signature)
+		}
 
 		hs.cert = &Certificate{
 			Certificate: [][]byte{signedCert},
