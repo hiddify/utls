@@ -569,6 +569,14 @@ func (uconn *UConn) MarshalClientHello() error {
 		inner.supportedSignatureAlgorithms = uconn.HandshakeState.Hello.SupportedSignatureAlgorithms
 		inner.sessionId = uconn.HandshakeState.Hello.SessionId
 		inner.supportedCurves = uconn.HandshakeState.Hello.SupportedCurves
+		// The server picks from the inner list, and the client takes only what its outer one has: a
+		// randomized fingerprint may leave a TLS 1.3 suite out.
+		inner.cipherSuites = nil
+		for _, id := range uconn.HandshakeState.Hello.CipherSuites {
+			if cipherSuiteTLS13ByID(id) != nil {
+				inner.cipherSuites = append(inner.cipherSuites, id)
+			}
+		}
 
 		ech.innerHello = inner
 
