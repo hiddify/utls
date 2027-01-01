@@ -501,7 +501,7 @@ func RealityServer(ctx context.Context, conn net.Conn, config *RealityConfig) (*
 			n, err := target.Read(buf)
 			if n == 0 {
 				if err != nil {
-					conn.Close()
+					realityClose(conn, err)
 					waitGroup.Done()
 					return
 				}
@@ -609,7 +609,8 @@ func RealityServer(ctx context.Context, conn net.Conn, config *RealityConfig) (*
 				}()
 			}
 			conn.Write(s2cSaved)
-			io.Copy(underlying, newRateLimitedConn(target, &config.LimitFallbackDownload))
+			_, endErr := io.Copy(underlying, newRateLimitedConn(target, &config.LimitFallbackDownload))
+			realityEnd(underlying, endErr)
 		}
 		waitGroup.Done()
 	}()
